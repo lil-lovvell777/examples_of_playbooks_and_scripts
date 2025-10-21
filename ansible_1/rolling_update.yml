@@ -1,0 +1,135 @@
+---
+- hosts: app
+  become: true
+  collections:
+    - community.docker
+  serial: 1                 # <-- по одному хосту: имитация Rolling Update
+  vars:
+    app_name: webapp
+    image: registry.example.com/webapp
+    version: "1.5.0"        # <-- выкатываемая версия
+    blue_port: 8080
+    green_port: 8081
+    public_port: 80         # nginx слушает здесь
+    health_path: /health
+    health_timeout: 10
+    health_retries: 24      # ~2 мин ожидания (24*5s)
+    state_dir: /etc/{{ app_name }}
+
+  pre_tasks:
+    - name: Ensure state dir exists
+      file:
+        path: "{{ state_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: Detect currently active backend port (defaults to blue)
+      stat:
+        path: "{{ state_dir }}/active_port"
+      register: active_file
+
+    - name: Read active port if file exists
+      slurp:
+        src: "{{ state_dir }}/active_port"
+      register: active_content
+      when: active_file.stat.exists
+
+    - name: Set current and next ports
+      set_fact:
+        current_port: "{{ (active_content.content | b64decode | trim) | default(blue_port, true) }}"
+        next_port: "{{ green_port if ( (active_content.content | default('') | b64decode(default='') | trim) | default(blue_port) | int ) == blue_port else blue_port }}"
+      when: active_file.stat.exists
+
+    - name: Set defaults when no state yet (first deployment)
+      set_fact:
+        current_port: "{{ blue_port }}"
+        next_port: "{{ green_port }}"
+      when: not active_file.stat.exists
+
+  tasks:
+    - name: Pull new image version
+      community.docker.docker_image:
+        name: "{{ image }}"
+        tag: "{{ version }}"
+        source: pull
+
+    - name: Run new container on next_port (side-by-side)
+      community.docker.docker_container:
+        name: "{{ app_name }}-{{ version }}-{{ next_port }}"
+        image: "{{ image }}:{{ version }}"
+        published_ports:
+          - "{{ next_port }}:80"      # контейнерный 80 → хостовый next_port
+        restart_policy: always
+        env:
+          APP_ENV: "prod"
+        state: started
+
+    - name: Wait for app health on next_port
+      uri:
+        url: "http://127.0.0.1:{{ next_port }}{{ health_path }}"
+        status_code: 200
+        timeout: "{{ health_timeout }}"
+      register: hc
+      retries: "{{ health_retries }}"
+      delay: 5
+      until: hc.status == 200
+
+    - name: Deploy nginx upstream pointed to next_port
+      template:
+        src: nginx_upstream.conf.j2
+        dest: /etc/nginx/conf.d/{{ app_name }}.conf
+        mode: "0644"
+      vars:
+        backend_port: "{{ next_port }}"
+        server_name: "_"
+
+    - name: Test nginx config
+      command: nginx -t
+      register: nginx_test
+      changed_when: false
+
+    - name: Reload nginx to switch traffic
+      systemd:
+        name: nginx
+        state: reloaded
+      when: nginx_test.rc == 0
+
+    - name: Stop and remove previous container if present
+      community.docker.docker_container:
+        name: "{{ app_name }}-old-{{ current_port }}"
+        state: absent
+      ignore_errors: true
+
+    - name: Try to detect previous unnamed container by port (fallback)
+      shell: |
+        docker ps --format '{{"{{.ID}} {{.Names}} {{.Ports}}"}}' \
+        | awk '/:{{current_port}}->/ {print $1}'
+      register: old_by_port
+      changed_when: false
+      failed_when: false
+
+    - name: Remove previous container by ID (fallback)
+      community.docker.docker_container:
+        container_default_behavior: no_defaults
+        container: "{{ old_by_port.stdout }}"
+        state: absent
+      when: old_by_port.stdout | length > 0
+
+    - name: Mark next_port as active
+      copy:
+        dest: "{{ state_dir }}/active_port"
+        content: "{{ next_port }}\n"
+        mode: "0644"
+
+    - name: Tag new container as current (optional rename)
+      shell: |
+        id=$(docker ps --format '{{"{{.ID}} {{.Names}}"}}' | awk '/{{ app_name }}-{{ version }}-{{ next_port }}/ {print $1}')
+        [ -n "$id" ] && docker rename "$id" "{{ app_name }}-old-{{ next_port }}" || true
+      changed_when: false
+      failed_when: false
+
+  post_tasks:
+    - name: Prune dangling images (optional)
+      shell: docker image prune -f
+      changed_when: false
+      failed_when: false
