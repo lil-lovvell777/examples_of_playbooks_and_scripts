@@ -1,0 +1,99 @@
+---
+- name: Install & autotune PostgreSQL by host memory
+  hosts: db
+  become: true
+  gather_facts: yes
+
+  vars:
+    # при желании можно переопределить с -e pg_version=15
+    pg_version: 15
+    # безопасное дефолтное значение для max_connections
+    pg_max_connections: 200
+
+  # Вычисления на основе фактов
+  pre_tasks:
+    - name: Calculate memory-based settings
+      set_fact:
+        mem_mb: "{{ ansible_facts.memtotal_mb | int }}"
+        shared_buffers_mb: "{{ (ansible_facts.memtotal_mb * 0.25) | int }}"
+        effective_cache_size_mb: "{{ (ansible_facts.memtotal_mb * 0.75) | int }}"
+        maintenance_work_mem_mb: "{{ [(ansible_facts.memtotal_mb * 0.05) | int, 2048] | min }}"
+        # work_mem ~= 25% ОЗУ / max_connections, ограничим 4..64MB
+        work_mem_mb_tmp: "{{ ((ansible_facts.memtotal_mb * 0.25) / pg_max_connections) | int }}"
+    - name: Clamp work_mem to safe bounds
+      set_fact:
+        work_mem_mb: "{{ [ [work_mem_mb_tmp, 64] | min, 4 ] | max }}"
+
+    # Определяем пакеты/сервис/путь к postgresql.conf под разные ОС
+    - name: OS-specific vars (Debian/Ubuntu)
+      set_fact:
+        pg_packages: ["postgresql-{{ pg_version }}"]
+        pg_service: "postgresql"
+        postgresql_conf_path: "/etc/postgresql/{{ pg_version }}/main/postgresql.conf"
+        data_dir_path: "/var/lib/postgresql/{{ pg_version }}/main"
+      when: ansible_facts.os_family == "Debian"
+
+    - name: OS-specific vars (RHEL/Rocky/Alma)
+      set_fact:
+        # если используете PGDG, можете заменить на postgresql{{ pg_version }}-server
+        pg_packages: ["postgresql-server"]
+        pg_service: "postgresql"
+        postgresql_conf_path: "/var/lib/pgsql/data/postgresql.conf"
+        data_dir_path: "/var/lib/pgsql/data"
+      when: ansible_facts.os_family == "RedHat"
+
+  tasks:
+    - name: Install PostgreSQL packages
+      package:
+        name: "{{ pg_packages }}"
+        state: present
+
+    # Инициализация кластера, если data_dir пуст
+    - name: Initdb on RHEL family if needed
+      command: "postgresql-setup --initdb"
+      args:
+        creates: "{{ data_dir_path }}/PG_VERSION"
+      when: ansible_facts.os_family == "RedHat"
+
+    # На Debian/Ubuntu кластеры обычно уже инициализированы установщиком
+
+    - name: Ensure service enabled (won't start yet if not running)
+      systemd:
+        name: "{{ pg_service }}"
+        enabled: true
+
+    # Рендерим postgresql.conf из шаблона с автоподбором
+    - name: Deploy tuned postgresql.conf
+      template:
+        src: "../templates/postgresql.conf.j2"
+        dest: "{{ postgresql_conf_path }}"
+        owner: postgres
+        group: postgres
+        mode: "0644"
+      notify: Restart PostgreSQL
+
+    # (опционально) создадим include dir для будущих override-конфигов
+    - name: Ensure conf.d include dir exists
+      file:
+        path: "{{ data_dir_path }}/conf.d"
+        state: directory
+        owner: postgres
+        group: postgres
+        mode: "0755"
+
+    - name: Ensure include in postgresql.conf (idempotent)
+      lineinfile:
+        path: "{{ postgresql_conf_path }}"
+        regexp: '^include_dir\s*=\s*''?conf\.d''?'
+        line: "include_dir = 'conf.d'"
+        insertafter: EOF
+        owner: postgres
+        group: postgres
+        mode: "0644"
+      notify: Restart PostgreSQL
+
+  handlers:
+    - name: Restart PostgreSQL
+      systemd:
+        name: "{{ pg_service }}"
+        state: restarted
