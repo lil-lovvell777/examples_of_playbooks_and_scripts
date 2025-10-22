@@ -1,0 +1,23 @@
+# Базовые параметры домена
+ipa_domain: "domain.local"
+ipa_realm: "DOMAIN.LOCAL"               # realm всегда UPPERCASE
+ipa_master_fqdn: "ipa1.domain.local"
+ipa_master_ip: "10.10.10.10"
+
+# Если поднимаем встроенный DNS на мастере
+ipa_setup_dns: true
+ipa_dns_forwarders:
+  - "8.8.8.8"
+  - "1.1.1.1"
+
+# Пароли берём из Vault
+ipa_admin_password: "{{ vault_ipa_admin_password }}"
+ipa_dm_password: "{{ vault_ipa_dm_password }}"     # Directory Manager
+
+# Параметры клиентов (ввод в домен)
+ipa_mkhomedir: true           # создавать home при первом логине
+ipa_force_join: true          # переприсоединять при расхождениях
+ipa_ssh_trust_dns: true
+
+# Базовая проверка времени (Kerberos чувствителен к дрейфу)
+time_sync_pkg: "chrony"

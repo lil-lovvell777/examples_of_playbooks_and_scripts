@@ -1,0 +1,41 @@
+- name: Provision FreeIPA Master
+  hosts: ipa_master
+  become: true
+  gather_facts: true
+  vars_files:
+    - ../vault/secrets.yml
+  collections:
+    - freeipa.ansible_freeipa
+
+  pre_tasks:
+    - name: Ensure time sync (chrony)
+      package:
+        name: "{{ time_sync_pkg }}"
+        state: present
+
+    - name: Ensure IPA server packages
+      package:
+        name:
+          - ipa-server
+          - ipa-server-dns
+        state: present
+
+    - name: Ensure hostname is FQDN
+      assert:
+        that:
+          - ansible_fqdn == ipa_master_fqdn
+        fail_msg: "FQDN на хосте не совпадает с ipa_master_fqdn={{ ipa_master_fqdn }}. Проверьте DNS/hostname."
+
+  roles:
+    - role: ipaserver
+      ipaserver_domain: "{{ ipa_domain }}"
+      ipaserver_realm: "{{ ipa_realm }}"
+      ipaserver_ip_address: "{{ ipa_master_ip }}"
+      ipaserver_setup_dns: "{{ ipa_setup_dns }}"
+      ipaserver_forwarders: "{{ ipa_dns_forwarders }}"
+      ipaserver_allow_zone_overlap: false
+      ipaserver_setup_kra: true
+      ipaserver_setup_ca: true
+      ipaserver_install_packages: false
+      ipaserver_admin_password: "{{ ipa_admin_password }}"
+      ipaserver_dm_password: "{{ ipa_dm_password }}"

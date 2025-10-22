@@ -1,0 +1,55 @@
+---
+- name: Enroll Clients into FreeIPA Domain
+  hosts: ipa_clients
+  become: true
+  gather_facts: true
+  serial: 1                          # по одному хосту → «rolling»
+  vars_files:
+    - ../vault/secrets.yml
+  collections:
+    - freeipa.ansible_freeipa #название директории, где хранятся скрипты и директории, к примеру ansible_freeipa
+
+  pre_tasks:
+    - name: Ensure time sync (chrony)
+      package:
+        name: "{{ time_sync_pkg }}"
+        state: present
+
+    - name: Ensure IPA client packages
+      package:
+        name:
+          - ipa-client
+          - sssd
+          - oddjob-mkhomedir
+        state: present
+
+    - name: Validate FQDN suffix
+      assert:
+        that:
+          - "'{{ ipa_domain }}' in ansible_fqdn"
+        fail_msg: "У хоста {{ inventory_hostname }} FQDN не в зоне {{ ipa_domain }}. Проверь /etc/hosts/DNS."
+
+  roles:
+    - role: ipaclient
+      ipaclient_domain: "{{ ipa_domain }}"
+      ipaclient_realm: "{{ ipa_realm }}"
+      ipaclient_servers:
+        - "{{ ipa_master_fqdn }}"
+      ipaclient_mkhomedir: "{{ ipa_mkhomedir }}"
+      ipaclient_ssh_trust_dns: "{{ ipa_ssh_trust_dns }}"
+      ipaclient_force_join: "{{ ipa_force_join }}"
+      ipaclient_principal: "admin"
+      ipaclient_password: "{{ ipa_admin_password }}"
+
+  post_tasks:
+    - name: Quick Kerberos ticket test
+      shell: |
+        echo "{{ ipa_admin_password }}" | kinit admin && klist -s
+      changed_when: false
+      failed_when: false
+
+    - name: Check SSSD responds (getent)
+      shell: getent passwd admin@{{ ipa_domain }}
+      register: ge
+      changed_when: false
+      failed_when: ge.rc != 0
